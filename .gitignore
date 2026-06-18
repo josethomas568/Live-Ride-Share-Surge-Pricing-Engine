@@ -1,0 +1,22 @@
+# Secrets / local config
+.env
+*.env
+!.env.example
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# Spark / pipeline runtime state (large, machine-specific)
+checkpoints/
+*.log
+spark-warehouse/
+.ivy2/
+
+# OS / editor cruft
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/

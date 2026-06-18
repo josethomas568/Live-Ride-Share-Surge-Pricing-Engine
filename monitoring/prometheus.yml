@@ -1,0 +1,20 @@
+global:
+  scrape_interval: 10s
+  evaluation_interval: 10s
+
+scrape_configs:
+  # Redpanda broker metrics (throughput, partitions, under-replicated, etc.)
+  - job_name: redpanda
+    metrics_path: /public_metrics
+    static_configs:
+      - targets: ["redpanda:9644"]
+
+  # Redis health/throughput via redis_exporter sidecar.
+  - job_name: redis
+    static_configs:
+      - targets: ["redis-exporter:9121"]
+
+  # Our surge state exporter (per-zone multiplier + geo for the map).
+  - job_name: surge
+    static_configs:
+      - targets: ["surge-exporter:9108"]

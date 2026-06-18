@@ -1,0 +1,224 @@
+## Live Ride-Share Surge Pricing Engine — local infrastructure
+## Sprint 1: Redpanda (broker + console), Spark master/worker, Redis.
+## All services share the `surge-net` bridge so they resolve each other by
+## container name (e.g. redpanda:9092, redis:6379, spark-master:7077).
+
+name: surge-engine
+
+networks:
+  surge-net:
+    driver: bridge
+
+volumes:
+  redpanda-data:
+  redis-data:
+  prometheus-data:
+  grafana-data:
+
+services:
+  # --------------------------------------------------------------------------
+  # Redpanda — Kafka-API-compatible broker. The generator publishes here.
+  #   - 9092  : Kafka API for clients ON the docker network (advertised as redpanda:9092)
+  #   - 19092 : Kafka API for clients on the HOST (advertised as localhost:19092)
+  #   - 9644  : Admin/metrics API (Prometheus scrape target for Grafana later)
+  # --------------------------------------------------------------------------
+  redpanda:
+    image: redpandadata/redpanda:v24.2.7
+    container_name: redpanda
+    command:
+      - redpanda
+      - start
+      - --smp=1
+      - --memory=1G
+      - --reserve-memory=0M
+      - --overprovisioned
+      - --node-id=0
+      - --check=false
+      - --kafka-addr=INTERNAL://0.0.0.0:9092,EXTERNAL://0.0.0.0:19092
+      - --advertise-kafka-addr=INTERNAL://redpanda:9092,EXTERNAL://localhost:19092
+      - --pandaproxy-addr=INTERNAL://0.0.0.0:8082,EXTERNAL://0.0.0.0:18082
+      - --advertise-pandaproxy-addr=INTERNAL://redpanda:8082,EXTERNAL://localhost:18082
+    ports:
+      - "19092:19092"   # Kafka API (host)
+      - "18082:18082"   # Pandaproxy/REST (host)
+      - "9644:9644"     # Admin + Prometheus metrics
+    volumes:
+      - redpanda-data:/var/lib/redpanda/data
+    networks:
+      - surge-net
+    healthcheck:
+      test: ["CMD-SHELL", "rpk cluster health | grep -q 'Healthy:.*true'"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 15s
+
+  # --------------------------------------------------------------------------
+  # Redpanda Console — web UI to inspect topics/messages. http://localhost:8080
+  # --------------------------------------------------------------------------
+  console:
+    image: redpandadata/console:v2.7.2
+    container_name: redpanda-console
+    depends_on:
+      redpanda:
+        condition: service_healthy
+    environment:
+      KAFKA_BROKERS: redpanda:9092
+    ports:
+      - "8080:8080"
+    networks:
+      - surge-net
+
+  # --------------------------------------------------------------------------
+  # One-shot: create topics with sane partition counts before anything runs.
+  # --------------------------------------------------------------------------
+  topic-init:
+    image: redpandadata/redpanda:v24.2.7
+    container_name: surge-topic-init
+    depends_on:
+      redpanda:
+        condition: service_healthy
+    entrypoint: ["/bin/bash", "-c"]
+    command:
+      - |
+        rpk topic create rider_requests -p 6 -r 1 --brokers redpanda:9092 || true
+        rpk topic create driver_pings   -p 6 -r 1 --brokers redpanda:9092 || true
+        rpk topic create surge_multipliers -p 6 -r 1 --brokers redpanda:9092 || true
+        rpk topic list --brokers redpanda:9092
+    networks:
+      - surge-net
+    restart: "no"
+
+  # --------------------------------------------------------------------------
+  # Spark master (Sprint 2 will submit the Structured Streaming job here).
+  #   - 7077 : cluster submit port
+  #   - 8081 : master web UI (mapped off 8080 to avoid the console clash)
+  # --------------------------------------------------------------------------
+  spark-master:
+    # Custom image = bitnamilegacy/spark:3.5.6 + redis-py (see Dockerfile.spark).
+    # Bitnami removed its free docker.io/bitnami images in 2025; the frozen
+    # copies live under bitnamilegacy, which the Dockerfile builds on.
+    build:
+      context: ./stream_processing
+      dockerfile: Dockerfile.spark
+    image: surge-spark:3.5.6
+    container_name: spark-master
+    environment:
+      SPARK_MODE: master
+      SPARK_RPC_AUTHENTICATION_ENABLED: "no"
+      SPARK_RPC_ENCRYPTION_ENABLED: "no"
+      SPARK_LOCAL_STORAGE_ENCRYPTION_ENABLED: "no"
+      SPARK_SSL_ENABLED: "no"
+    ports:
+      - "7077:7077"
+      - "8081:8080"   # Spark master UI -> http://localhost:8081
+    volumes:
+      - ./stream_processing:/opt/jobs            # Sprint 2 job lands here
+      - ./checkpoints:/opt/checkpoints           # Sprint 3 fault-tolerance
+    networks:
+      - surge-net
+
+  spark-worker:
+    build:
+      context: ./stream_processing
+      dockerfile: Dockerfile.spark
+    image: surge-spark:3.5.6
+    container_name: spark-worker
+    depends_on:
+      - spark-master
+    environment:
+      SPARK_MODE: worker
+      SPARK_MASTER_URL: spark://spark-master:7077
+      SPARK_WORKER_MEMORY: 2G
+      SPARK_WORKER_CORES: 2
+      SPARK_RPC_AUTHENTICATION_ENABLED: "no"
+      SPARK_RPC_ENCRYPTION_ENABLED: "no"
+      SPARK_SSL_ENABLED: "no"
+    volumes:
+      - ./stream_processing:/opt/jobs
+      - ./checkpoints:/opt/checkpoints
+    networks:
+      - surge-net
+
+  # --------------------------------------------------------------------------
+  # Redis — Sprint 3 sink for sub-millisecond surge lookups.
+  # --------------------------------------------------------------------------
+  redis:
+    image: redis:7.2-alpine
+    container_name: redis
+    command: ["redis-server", "--appendonly", "yes"]
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis-data:/data
+    networks:
+      - surge-net
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+
+  # --------------------------------------------------------------------------
+  # Monitoring (Sprint 3): redis-exporter -> Prometheus; surge-exporter turns
+  # Redis surge state into geo-labelled metrics; Grafana renders the dashboards.
+  # --------------------------------------------------------------------------
+  redis-exporter:
+    image: oliver006/redis_exporter:v1.62.0
+    container_name: redis-exporter
+    environment:
+      REDIS_ADDR: redis://redis:6379
+    ports:
+      - "9121:9121"
+    depends_on:
+      - redis
+    networks:
+      - surge-net
+
+  surge-exporter:
+    build:
+      context: ./monitoring
+      dockerfile: Dockerfile.exporter
+    container_name: surge-exporter
+    environment:
+      REDIS_HOST: redis
+      REDIS_PORT: "6379"
+      EXPORTER_PORT: "9108"
+    ports:
+      - "9108:9108"
+    depends_on:
+      - redis
+    networks:
+      - surge-net
+
+  prometheus:
+    image: prom/prometheus:v2.54.1
+    container_name: prometheus
+    volumes:
+      - ./monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus-data:/prometheus
+    ports:
+      - "9090:9090"
+    networks:
+      - surge-net
+
+  grafana:
+    image: grafana/grafana:11.2.0
+    container_name: grafana
+    environment:
+      # Local-dev defaults. Override via .env for any non-local deployment;
+      # never expose this stack to the internet with admin/admin.
+      GF_SECURITY_ADMIN_USER: ${GRAFANA_USER:-admin}
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_PASSWORD:-admin}
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      # Geomap is core; no extra plugins needed.
+    volumes:
+      - ./monitoring/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./monitoring/grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - grafana-data:/var/lib/grafana
+    ports:
+      - "3000:3000"
+    depends_on:
+      - prometheus
+    networks:
+      - surge-net

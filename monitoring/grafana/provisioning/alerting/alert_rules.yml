@@ -1,0 +1,103 @@
+apiVersion: 1
+
+# Provisioned unified-alerting rules. Grafana auto-creates the "Surge Alerts"
+# folder on load. Rules route to the default contact point via the default
+# notification policy unless you wire up your own (Slack/PagerDuty/email).
+groups:
+  - orgId: 1
+    name: pipeline-liveness
+    folder: Surge Alerts
+    interval: 30s          # how often the rule is evaluated
+    rules:
+      # ----------------------------------------------------------------------
+      # Pipeline stall canary.
+      # surge_last_update_age_seconds = seconds since the Spark job last wrote to
+      # Redis. The job triggers every 10s, so >30s (3x) means a silent stall:
+      # dead worker, lost checkpoint, broker outage, or crashed driver.
+      # ----------------------------------------------------------------------
+      - uid: surge-pipeline-stall
+        title: Surge pipeline stalled (no fresh data > 30s)
+        condition: C
+        for: 1m            # must stay breached for 1m to fire (debounces blips)
+        data:
+          - refId: A
+            relativeTimeRange: { from: 300, to: 0 }
+            datasourceUid: prometheus
+            model:
+              refId: A
+              editorMode: code
+              expr: surge_last_update_age_seconds
+              instant: true
+              range: false
+          - refId: B
+            relativeTimeRange: { from: 300, to: 0 }
+            datasourceUid: __expr__
+            model:
+              refId: B
+              type: reduce
+              reducer: last
+              expression: A
+          - refId: C
+            relativeTimeRange: { from: 300, to: 0 }
+            datasourceUid: __expr__
+            model:
+              refId: C
+              type: threshold
+              expression: B
+              conditions:
+                - evaluator: { type: gt, params: [30] }
+        noDataState: Alerting        # absent metric == pipeline is down == alert
+        execErrState: Alerting
+        labels:
+          severity: critical
+          component: stream-processing
+        annotations:
+          summary: "Surge pipeline has not updated Redis in over 30s"
+          description: >
+            surge_last_update_age_seconds exceeded 30s (3x the 10s trigger
+            interval). Likely a stalled/crashed Spark worker or driver, a lost
+            checkpoint, or a Redpanda/Redis outage. Check the Spark master UI
+            (:8081) and the System Health dashboard, then see
+            docs/fault_tolerance_review.md for recovery steps.
+
+      # ----------------------------------------------------------------------
+      # Secondary signal: no zones reporting at all.
+      # ----------------------------------------------------------------------
+      - uid: surge-no-active-zones
+        title: No active surge zones
+        condition: C
+        for: 2m
+        data:
+          - refId: A
+            relativeTimeRange: { from: 300, to: 0 }
+            datasourceUid: prometheus
+            model:
+              refId: A
+              editorMode: code
+              expr: surge_zones_active
+              instant: true
+              range: false
+          - refId: B
+            relativeTimeRange: { from: 300, to: 0 }
+            datasourceUid: __expr__
+            model: { refId: B, type: reduce, reducer: last, expression: A }
+          - refId: C
+            relativeTimeRange: { from: 300, to: 0 }
+            datasourceUid: __expr__
+            model:
+              refId: C
+              type: threshold
+              expression: B
+              conditions:
+                - evaluator: { type: lt, params: [1] }
+        noDataState: Alerting
+        execErrState: Alerting
+        labels:
+          severity: warning
+          component: stream-processing
+        annotations:
+          summary: "No zones are reporting surge data"
+          description: >
+            surge_zones_active dropped to 0 for 2m. Either the generator stopped
+            or every zone's Redis key expired (no fresh windows). Check that the
+            generator and streaming job are both running.

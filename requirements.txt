@@ -1,0 +1,9 @@
+# Ingestion layer (Sprint 1)
+aiokafka==0.11.0
+# aiokafka pulls a pure-python kafka codec; no system librdkafka needed.
+
+# Storage & monitoring layer (Sprint 3)
+# redis-py is needed on the Spark driver for the foreachBatch sink, and by the
+# surge exporter. The submit script installs it into the spark-master container.
+redis==5.0.8
+prometheus-client==0.20.0

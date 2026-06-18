@@ -1,0 +1,10 @@
+# Spark image for the surge engine = Bitnami Spark + redis-py for the
+# foreachBatch sink (which runs on the driver). Baking the dependency in avoids
+# fragile runtime `pip install` over `docker compose exec` (pip isn't on root's
+# PATH there, and the exec bypasses the entrypoint).
+FROM bitnamilegacy/spark:3.5.6
+
+USER root
+# pip IS on PATH during image build (image ENV), unlike a root exec shell.
+RUN pip install --no-cache-dir redis==5.0.8
+USER 1001
