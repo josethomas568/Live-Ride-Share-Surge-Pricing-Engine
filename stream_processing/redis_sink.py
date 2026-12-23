@@ -17,8 +17,8 @@ Redis layout
 ------------
   surge:zone:{zone_id}   HASH   surge_multiplier, demand, supply, ratio,
                                 window_start, window_end, lat, lon, zone_name,
-                                updated_at_ms         (EXPIRE = 2*window, stale zones vanish)
-  surge:ranking          ZSET   zone_id -> surge_multiplier (hot zones on top)
+                                updated_at_ms         (EXPIRE = SURGE_TTL_SECONDS, default 60)
+  surge:ranking          ZSET   zone_id -> surge_multiplier (live zones only)
   surge:meta             HASH   last_batch_id, last_update_ms, zones_active
   channel surge:updates  PUBSUB JSON per update (optional live push to APIs)
 """
@@ -92,7 +92,7 @@ def write_batch(rows, client=None, *, batch_id: int = -1) -> int:
     """
     client = client or get_redis_client()
     now_ms = int(time.time() * 1000)
-    written = 0
+    written = set()  # zones, not rows: a batch can hold several windows per zone
 
     for row in rows:
         m = _row_to_mapping(row)
@@ -113,14 +113,22 @@ def write_batch(rows, client=None, *, batch_id: int = -1) -> int:
         pipe.zadd("surge:ranking", {zid: m["surge_multiplier"]})
         pipe.publish("surge:updates", json.dumps(m))
         pipe.execute()
-        written += 1
+        written.add(zid)
+
+    # Zone hashes expire on their own but sorted-set members don't, so a zone
+    # that goes quiet would keep its last surge in the ranking forever.
+    ranked = client.zrange("surge:ranking", 0, -1)
+    live = [z for z in ranked if client.exists(f"surge:zone:{z}")]
+    stale = [z for z in ranked if z not in live]
+    if stale:
+        client.zrem("surge:ranking", *stale)
 
     client.hset("surge:meta", mapping={
         "last_batch_id": batch_id,
         "last_update_ms": now_ms,
-        "zones_active": written,
+        "zones_active": len(live),
     })
-    return written
+    return len(written)
 
 
 def make_foreach_batch():
