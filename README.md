@@ -300,6 +300,7 @@ match a clean control run. See the review doc for the full checklist.
 - `redis_sink.write_batch` tested against a fake Redis: confirmed **idempotent
   replay** (state unchanged), **window advance** (older→newer), **stale-window
   rejection** (monotonic guard), and ranking ZSET updates.
+  These checks are in `tests/`: `pip install pytest fakeredis && pytest tests`.
 - `surge_exporter.scrape_once` tested: surge gauge + geo labels populated and the
   freshness age gauge tracks `surge:meta`.
 
