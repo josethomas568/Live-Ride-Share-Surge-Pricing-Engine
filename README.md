@@ -1,31 +1,39 @@
-# Live Ride-Share Surge Pricing Engine
+# Live ride-share surge pricing
 
-A four-stage streaming pipeline: **async generator → Redpanda → PySpark → Redis**, with Grafana for visibility.
-
-> ⚠️ **Local development only.** This stack ships with no authentication on
-> Redpanda/Redis/Spark and publishes all ports to the host with default
-> credentials (Grafana `admin`/`admin`, overridable via `.env`). Do **not**
-> expose it to the public internet or run it as-is in production. Harden auth,
-> network exposure, and secrets first.
+This streaming pipeline calculates surge prices for 8 city zones from live rider requests and driver locations. It keeps working when events arrive late, twice, broken or without a location.
 
 ```
- ingestion/ (asyncio)        Redpanda            PySpark Structured        Redis
- rider_requests  ───────►  rider_requests  ──►   Streaming (Sprint 2)  ──► surge:* (Sprint 3)
- driver_pings    ───────►  driver_pings         30s tumbling windows        sub-ms lookups
-                                                 1-min watermark
+event generator → Redpanda (Kafka) → PySpark → Redis → Grafana
+                  2 topics           30 s windows  latest price   dashboards
+                                     1 min late     per zone       and alerts
 ```
 
-## Status
+- **Price:** demand divided by available drivers for each zone and 30-second window, kept between 1x and 5x.
+- **Late events:** counted if they arrive within 1 minute.
+- **Duplicates:** removed before counting, and writes to Redis are safe to repeat after a crash.
+- **Monitoring:** Grafana dashboards, with alerts if the pipeline stops or no zone is active.
 
-| Sprint | Scope | State |
-|--------|-------|-------|
-| **1** | Local infra up; generator publishing raw events to Redpanda | ✅ done |
-| **2** | PySpark consumes stream, applies windowed aggregations, prints to console | ✅ done |
-| **3** | Redis sink + Grafana dashboards + fault-tolerance stress test | ✅ this delivery |
+The events are simulated. The generator breaks some of them on purpose, to test the pipeline. Read the [fault-tolerance review](docs/fault_tolerance_review.md) for how it recovers from a crash.
+
+> **Local use only.** The stack has no authentication and uses default passwords. Do not put it on the public internet.
+
+## Start it
+
+You need Docker.
+
+```bash
+make up                 # start the stack
+make install
+make generate           # send events (leave this running)
+make stream-redis       # in a second terminal: calculate prices
+make dashboards         # print the Grafana address
+```
+
+The rest of this page describes each part in detail.
 
 ---
 
-## Sprint 1 — what's here
+## Part 1: event generator
 
 ```
 docker-compose.yml      Redpanda (+console), Spark master/worker, Redis on surge-net
@@ -38,7 +46,7 @@ Makefile                up / down / topics / generate helpers
 .env.example            copy to .env to tune
 ```
 
-## Quick start
+### Start the generator
 
 ```bash
 # 1. Bring up the local stack
@@ -107,7 +115,7 @@ docker compose exec redpanda rpk topic consume rider_requests --num 5
 ```
 
 Messages are **keyed by `zone_id`** so a zone's events stay on one partition,
-preserving ordering for the windowed supply/demand ratio in Sprint 2.
+preserving ordering for the windowed supply/demand ratio.
 `event_ts_ms` is the **event time** Spark will watermark on; `ingest_ts_ms` lets
 us measure end-to-end lag.
 
@@ -116,8 +124,7 @@ us measure end-to-end lag.
 ## Documented edge cases (intentional messiness)
 
 The generator deliberately injects the failure modes a real mobile/network
-fleet produces. Probabilities are tunable in `.env`. **Sprint 2's Spark job must
-survive every one of these** — that's why they exist now.
+fleet produces. Probabilities are tunable in `.env`. The Spark job must survive every one of them.
 
 | Edge case | Knob | Default | Downstream handling required |
 |-----------|------|---------|------------------------------|
@@ -138,7 +145,7 @@ are the ones we inject on purpose.
 - `SIGINT`/`SIGTERM` trigger a graceful drain: cancel streams, `flush()`, then
   `stop()` so no in-flight batch is lost.
 - Throughput is rate-controlled per stream; bump `RIDER_RATE`/`DRIVER_RATE` for
-  stress testing in Sprint 3.
+  stress testing.
 
 ---
 
@@ -151,12 +158,11 @@ are the ones we inject on purpose.
   dropped-field / duplicate / late events all appear at expected rates. Graceful
   shutdown drained cleanly.
 
-> The full end-to-end run (real Redpanda) requires Docker on your machine — the
-> build sandbox has no Docker daemon. `make up && make generate` is the live test.
+> These checks do not need Docker. To test the full event flow, run `make up && make generate`.
 
 ---
 
-## Sprint 2 — stream processing
+## Part 2: stream processing
 
 ```
 stream_processing/
@@ -167,7 +173,7 @@ stream_processing/
 ### Run it
 
 ```bash
-make up            # stack running (Sprint 1)
+make up            # stack running (part 1)
 make generate &    # firehose into Redpanda (separate terminal is cleaner)
 make stream        # submit the streaming job -> live windows on the console
 ```
@@ -196,7 +202,7 @@ Console output (update mode, every 10s trigger):
 | **Supply** | distinct driver pings with status `available` (en_route/occupied excluded) |
 | **Surge** | `clamp(demand / max(supply,1), 1.0, 5.0)` → scarce drivers push the multiplier up |
 
-### Messy-data handling (mirrors Sprint 1 edge cases)
+### Messy-data handling 
 
 `parse()` drops what it can't trust before aggregating: malformed JSON
 (`from_json` → null struct), missing event time, and GPS dropouts (null
@@ -213,13 +219,11 @@ stress tests.
   across multiple windows, surge always within `[1.0, 5.0]`, duplicates collapsed
   by `event_id`. Hot zone (airport) surged to 3.56×, quiet zone held at 1.0×.
 
-> PySpark isn't installable in the offline build sandbox, so the live Spark run
-> (`make stream`) is your real test — it needs internet on first run to fetch the
-> `spark-sql-kafka-0-10` connector jar (then cached).
+> These checks do not need Spark. To test the live job, run `make stream`. The first run needs internet access to get the Kafka connector.
 
 ---
 
-## Sprint 3 — storage, visibility & fault tolerance
+## Part 3: storage, dashboards and fault tolerance
 
 ```
 stream_processing/redis_sink.py     foreachBatch -> Redis (idempotent upsert)
@@ -303,14 +307,4 @@ match a clean control run. See the review doc for the full checklist.
 - `surge_exporter.scrape_once` tested: surge gauge + geo labels populated and the
   freshness age gauge tracks `surge:meta`.
 
-> Live Spark/Grafana/Prometheus runs need Docker (no daemon in the build sandbox).
-> First `make stream-redis` fetches the Kafka connector jar; `surge-exporter` is
-> built from `monitoring/Dockerfile.exporter`.
-
----
-
-## Project complete
-
-All three sprints delivered: async generator → Redpanda → PySpark
-(1-min watermark, 30s tumbling windows) → Redis, with Prometheus/Grafana
-visibility and a documented exactly-once recovery story.
+> These checks do not need Docker. To test the live dashboards, run `make stream-redis`. The first run needs internet access to get the Kafka connector.
